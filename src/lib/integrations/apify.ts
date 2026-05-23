@@ -1,15 +1,37 @@
-import { ApifyClient } from "apify-client";
+// CrimeSignal calls Apify via the hosted Apify MCP server (https://mcp.apify.com)
+// using the official MCP TypeScript SDK over Streamable HTTP. The pre-bound tool
+// `apify--rag-web-browser` runs the actor; `get-dataset-items` reads the result.
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ContextItem, Incident, UnitType } from "../types";
 
 const TOKEN = process.env.APIFY_TOKEN;
-const client = TOKEN ? new ApifyClient({ token: TOKEN }) : null;
+const MCP_URL = process.env.APIFY_MCP_URL ?? "https://mcp.apify.com";
+const RAG_TOOL = process.env.APIFY_RAG_TOOL ?? "apify--rag-web-browser";
 
-// A fast, reliable Apify actor that takes a search query and returns
-// structured web search results — well-suited for synchronous calls.
-const RAG_BROWSER_ACTOR = process.env.APIFY_RAG_ACTOR ?? "apify/rag-web-browser";
+let clientPromise: Promise<Client> | null = null;
+
+function getClient(): Promise<Client> | null {
+  if (!TOKEN) return null;
+  if (clientPromise) return clientPromise;
+  clientPromise = (async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(MCP_URL), {
+      requestInit: { headers: { Authorization: `Bearer ${TOKEN}` } },
+    });
+    const client = new Client({ name: "crimesignal", version: "0.1.0" });
+    await client.connect(transport);
+    return client;
+  })().catch((err) => {
+    console.warn("[apify-mcp] connect failed:", err);
+    clientPromise = null;
+    throw err;
+  });
+  return clientPromise;
+}
 
 export function apifyConfigured() {
-  return !!client;
+  return !!TOKEN;
 }
 
 type RawItem = {
@@ -49,43 +71,53 @@ function searchQueryFor(
   }
 }
 
-async function runRagBrowser(query: string): Promise<
-  { title: string; content: string; url?: string }[]
-> {
-  if (!client) return [];
+function stripFences(s: string): string {
+  return s.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+}
+
+type DatasetItem = {
+  markdown?: string;
+  text?: string;
+  searchResult?: { title?: string; description?: string; url?: string };
+  metadata?: { title?: string; description?: string; url?: string };
+};
+
+async function runRagBrowser(
+  client: Client,
+  query: string
+): Promise<DatasetItem[]> {
+  const callRes = await client.callTool({
+    name: RAG_TOOL,
+    arguments: { query, maxResults: 3 },
+  });
+  if (callRes.isError) {
+    throw new Error(`MCP call-actor error for "${query}"`);
+  }
+  const content = callRes.content as Array<{ type: string; text?: string }>;
+  const metaText = content?.[0]?.text;
+  if (!metaText) return [];
+  let meta: { storages?: { datasets?: { default?: { id?: string } } } };
   try {
-    const run = await client.actor(RAG_BROWSER_ACTOR).call(
-      { query, maxResults: 3 },
-      { timeout: 25, waitSecs: 25 }
-    );
-    const ds = await client.dataset(run.defaultDatasetId).listItems({
-      limit: 3,
-    });
-    return ds.items
-      .map((it: Record<string, unknown>) => {
-        const title =
-          (it.title as string) ||
-          (it.metadata as Record<string, unknown> | undefined)?.title as string ||
-          (it.url as string) ||
-          "Untitled";
-        const content =
-          (it.markdown as string) ||
-          (it.text as string) ||
-          (it.description as string) ||
-          (it.crawl as Record<string, unknown> | undefined)?.text as string ||
-          JSON.stringify(it).slice(0, 600);
-        const url = it.url as string | undefined;
-        return {
-          title: String(title).slice(0, 140),
-          content: String(content).slice(0, 800),
-          url,
-        };
-      })
-      .filter((it) => it.content.length > 20);
-  } catch (err) {
-    console.warn(`[apify] actor call failed for "${query}":`, err);
+    meta = JSON.parse(metaText);
+  } catch {
+    // Some responses arrive plain (no JSON header). Best effort.
     return [];
   }
+  const datasetId = meta.storages?.datasets?.default?.id;
+  if (!datasetId) return [];
+
+  const itemsRes = await client.callTool({
+    name: "get-dataset-items",
+    arguments: { datasetId, limit: 3 },
+  });
+  const raw = (itemsRes.content as Array<{ type: string; text?: string }>)?.[0]
+    ?.text;
+  if (!raw) return [];
+  const parsed = JSON.parse(stripFences(raw));
+  const items: DatasetItem[] = Array.isArray(parsed)
+    ? (parsed as DatasetItem[])
+    : ((parsed?.items as DatasetItem[]) ?? []);
+  return items;
 }
 
 export async function fetchContextForUnit(
@@ -94,25 +126,48 @@ export async function fetchContextForUnit(
 ): Promise<RawItem[]> {
   const wanted = PLAN_BY_UNIT[unitType];
 
+  let client: Client | null = null;
+  try {
+    client = (await getClient()) ?? null;
+  } catch {
+    client = null;
+  }
+
   if (!client) {
     return fallbackItems(unitType, incident, wanted);
   }
 
-  // Race actor calls in parallel; if any fail we still return what we have.
+  // Run actor calls in parallel; degrade gracefully per-type.
   const settled = await Promise.allSettled(
     wanted.map(async (type) => {
       const q = searchQueryFor(type, incident);
-      const results = await runRagBrowser(q);
-      if (results.length === 0) {
-        return fallbackItems(unitType, incident, [type]);
+      let items: DatasetItem[] = [];
+      try {
+        items = await runRagBrowser(client!, q);
+      } catch (err) {
+        console.warn(`[apify-mcp] actor "${type}" failed:`, err);
       }
-      return results.map<RawItem>((r) => ({
-        source: `Apify: ${RAG_BROWSER_ACTOR} (${type})`,
-        type,
-        title: r.title,
-        content: r.content,
-        url: r.url,
-      }));
+      if (items.length === 0) return fallbackItems(unitType, incident, [type]);
+      return items.map<RawItem>((it) => {
+        const title =
+          it.searchResult?.title ||
+          it.metadata?.title ||
+          it.searchResult?.url ||
+          "Untitled result";
+        const content =
+          it.markdown ||
+          it.text ||
+          it.searchResult?.description ||
+          it.metadata?.description ||
+          "";
+        return {
+          source: `Apify MCP (${type}) · ${RAG_TOOL}`,
+          type,
+          title: String(title).slice(0, 140),
+          content: String(content).slice(0, 800),
+          url: it.searchResult?.url || it.metadata?.url,
+        };
+      });
     })
   );
 
